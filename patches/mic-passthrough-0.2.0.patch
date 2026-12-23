@@ -1,0 +1,132 @@
+--- a/crates/daemon/src/main.rs
++++ b/crates/daemon/src/main.rs
+@@ -198,18 +198,86 @@
+ /// the environment answers -- which is right when the daemon runs inside the
+ /// session and wrong nowhere else, since a machine with no sound server simply
+ /// reports that it has none.
+-/// Say what a guest's microphone delivered, once a second while it does.
++/// Play a guest's microphone into a named sink, once a second
++/// saying what arrived while it does.
+ ///
+-/// **A count and a rate rather than every packet.** A hundred lines a second
+-/// says nothing that one line a second does not, and it buries the rest of the
+-/// log while it does it.
+-fn report_microphone(heard: &lowlat::microphone::Receiver) {
++/// **The daemon hands raw samples to a session-side feeder, it does
++/// not play them itself.** The decoded samples (mono, s16le,
++/// 48 kHz, one packet per 20 ms) go over a Unix socket at
++/// `/run/lowlatd/microphone.sock`; a small user service reads the
++/// socket and feeds `pw-cat` into the named sink. Keeping the sound
++/// server's playback on the session side is what lets the daemon
++/// stay a root process that only decodes, and the newest sound
++/// wins: a packet that cannot be written before the next arrives
++/// is dropped rather than queued behind stale sound, matching the
++/// microphone queue's own rule.
++fn play_microphone(heard: &lowlat::microphone::Receiver, sink: &str) {
++    use std::io::Write;
++    use std::os::unix::fs::PermissionsExt;
++    use std::os::unix::net::{UnixListener, UnixStream};
++
++    let path = "/run/lowlatd/microphone.sock";
++    if let Err(error) = std::fs::remove_file(path) {
++        if error.kind() != std::io::ErrorKind::NotFound {
++            lowlat_common::log_warn!("lowlatd: microphone socket stale file: {error}");
++        }
++    }
++    let listener = match UnixListener::bind(path) {
++        Ok(listener) => listener,
++        Err(error) => {
++            lowlat_common::log_warn!("lowlatd: microphone socket {path}: {error}");
++            return;
++        }
++    };
++    // The feeder runs as the session user; the socket must be
++    // connectable by it, not just readable, and by nobody else: a
++    // microphone channel is not world-writable. Hand the socket to
++    // the configured owner (the unit's OPEN_PARSEC_OWNER_UID).
++    let owner: u32 = std::env::var("OPEN_PARSEC_OWNER_UID")
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(1000);
++    // Path-based chown: fchown on a bound Unix socket reports
++    // success but leaves the owner unchanged on this kernel.
++    let chowned = match std::ffi::CString::new(path) {
++        Ok(c_path) => unsafe { libc::chown(c_path.as_ptr(), owner, owner) },
++        Err(_) => -1,
++    };
++    if chowned != 0 {
++        lowlat_common::log_warn!(
++            "lowlatd: microphone socket chown to {owner} failed: {}",
++            std::io::Error::last_os_error()
++        );
++    }
++    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
++    lowlat_common::log_info!("lowlatd: guest microphone socket {path} -> sink {sink}");
+     let mut samples = [0i16; 960];
+     let mut packets = 0u64;
+     let mut lost = 0u64;
+     let mut loudest = 0i16;
+     let mut said = lowlat_common::clock::Time::now();
++    let mut bytes = [0u8; 960 * 2];
++    let mut client: Option<UnixStream> = None;
+     loop {
++        if client.is_none() {
++            match listener.accept() {
++                Ok((stream, _addr)) => {
++                    lowlat_common::log_info!("lowlatd: microphone feeder connected");
++                    client = Some(stream);
++                }
++                Err(error) => {
++                    lowlat_common::log_warn!("lowlatd: microphone accept: {error}");
++                    std::thread::sleep(std::time::Duration::from_secs(1));
++                }
++            }
++            continue;
++        }
++        let Some(stream) = client.as_mut() else {
++            continue;
++        };
++        stream
++            .set_read_timeout(Some(std::time::Duration::from_millis(600)))
++            .ok();
+         match heard.recv_timeout_into(std::time::Duration::from_millis(500), &mut samples) {
+             lowlat::microphone::Taken::Empty => {}
+             lowlat::microphone::Taken::Took {
+@@ -223,6 +291,14 @@
+                     .iter()
+                     .take(count)
+                     .fold(loudest, |peak, sample| peak.max(sample.saturating_abs()));
++                for (dst, src) in bytes[..count * 2].chunks_exact_mut(2).zip(samples[..count].iter()) {
++                    dst.copy_from_slice(&src.to_le_bytes());
++                }
++                if stream.write_all(&bytes[..count * 2]).is_err() {
++                    lowlat_common::log_warn!("lowlatd: microphone feeder gone");
++                    client = None;
++                    continue;
++                }
+                 if lowlat_common::clock::elapsed_ms(said) >= 1000.0 {
+                     said = lowlat_common::clock::Time::now();
+                     lowlat_common::log_info!(
+@@ -1106,9 +1182,10 @@
+     // reports what arrived: that is the whole of what a live run needs to see.
+     let (hear, heard) = lowlat::microphone::queue();
+     if flag_set("--accept-microphone") {
++        let sink = flag("--microphone-sink").unwrap_or_else(|| "parsec-virtual-mic-sink".to_owned());
+         std::thread::Builder::new()
+             .name("lowlat-mic".to_owned())
+-            .spawn(move || report_microphone(&heard))
++            .spawn(move || play_microphone(&heard, &sink))
+             .ok();
+     }
+     // **Opened before the first guest and independent of one.** A session-side
+--- a/apps/control/control.py
++++ b/apps/control/control.py
+@@ -60,7 +60,7 @@
+ def environment(config):
+     config = checked(config)
+     args = ["--name", config["name"], "--codec", config["codec"], "--fps", str(config["fps"]),
+-            "--bitrate", str(config["bitrate"]), "--max-guests", "1", "--quality", "latency", "--no-host-mute"]
++            "--bitrate", str(config["bitrate"]), "--max-guests", "1", "--quality", "latency", "--no-host-mute", "--accept-microphone", "--microphone-sink", "parsec-virtual-mic-sink"]
+     if config["encoder"] != "auto": args += ["--encoder", config["encoder"]]
+     if config["output"]: args += ["--output", config["output"]]
+     if config["allow_guests"]: args += ["--allow-guests"]

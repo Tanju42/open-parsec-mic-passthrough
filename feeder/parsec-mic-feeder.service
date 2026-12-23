@@ -1,0 +1,13 @@
+[Unit]
+Description=Parsec guest microphone feeder (socket -> pw-cat -> virtual mic sink)
+After=parsec-virtual-mic.service
+Wants=parsec-virtual-mic.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/parsec-mic-feeder.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

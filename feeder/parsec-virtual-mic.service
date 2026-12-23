@@ -1,0 +1,13 @@
+[Unit]
+Description=Virtual microphone for Parsec guest mic (open-parsecd playback sink)
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in $(seq 1 20); do pactl info >/dev/null 2>&1 && break; sleep 1; done; pactl load-module module-null-sink sink_name=parsec-virtual-mic-sink sink_properties=device.description=Parsec-Virtual-Mic-Sink; pactl load-module module-remap-source master=parsec-virtual-mic-sink.monitor source_name=parsec-virtual-mic source_properties=device.description=Parsec-Virtual-Mic'
+ExecStop=/bin/sh -c 'pactl unload-module module-remap-source 2>/dev/null; pactl unload-module module-null-sink 2>/dev/null; true'
+
+[Install]
+WantedBy=default.target
